@@ -181,7 +181,9 @@ typedef struct ossl_ml_kem_key_st {
      */
     uint8_t *rho; /* Public matrix seed */
     uint8_t *pkhash; /* Public key hash */
+    int lazy; /* Lazy or Eager Matrix */
     struct ossl_ml_kem_scalar_st *t; /* Public key vector */
+    /* A NULL matrix (m) indicates a lazy matrix approach */
     struct ossl_ml_kem_scalar_st *m; /* Pre-computed pubkey matrix */
     struct ossl_ml_kem_scalar_st *s; /* Private key secret vector */
     uint8_t *z; /* Private key FO failure secret */
@@ -205,6 +207,7 @@ typedef struct ossl_ml_kem_key_st {
 /* The public key is always present, when the private is */
 #define ossl_ml_kem_key_vinfo(key) ((key)->vinfo)
 #define ossl_ml_kem_have_pubkey(key) ((key)->t != NULL)
+#define ossl_ml_kem_have_precomputed_matrix(key) ((key)->m != NULL)
 #define ossl_ml_kem_have_prvkey(key) ((key)->s != NULL)
 #define ossl_ml_kem_have_seed(key) ((key)->d != NULL)
 #define ossl_ml_kem_have_dkenc(key) ((key)->encoded_dk != NULL)

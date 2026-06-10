@@ -28,6 +28,8 @@ use OpenSSL::paramnames qw(produce_param_decoder);
 #include "prov/providercommon.h"
 #include "prov/securitycheck.h"
 
+#define OSSL_PKEY_PARAM_ML_KEM_LAZY "lazy"
+
 static OSSL_FUNC_keymgmt_gen_fn mlx_kem_gen;
 static OSSL_FUNC_keymgmt_gen_cleanup_fn mlx_kem_gen_cleanup;
 static OSSL_FUNC_keymgmt_gen_set_params_fn mlx_kem_gen_set_params;
@@ -62,6 +64,7 @@ typedef struct mlx_kem_gen_ctx_st {
     char *propq;
     int selection;
     unsigned int evp_type;
+    int lazy;
 } PROV_ML_KEM_GEN_CTX;
 
 static void mlx_kem_key_free(void *vkey)
@@ -95,6 +98,7 @@ mlx_kem_key_new(unsigned int v, OSSL_LIB_CTX *libctx, char *propq)
     key->xkey = key->mkey = NULL;
     key->state = MLX_HAVE_NOKEYS;
     key->propq = propq;
+    key->lazy = 0;
     return key;
 
 err:
@@ -152,6 +156,7 @@ static int mlx_kem_match(const void *vkey1, const void *vkey2, int selection)
 {- produce_param_decoder('ml_kem_import_export',
                          (['OSSL_PKEY_PARAM_PRIV_KEY', 'privkey', 'octet_string'],
                           ['OSSL_PKEY_PARAM_PUB_KEY',  'pubkey',  'octet_string'],
+                          ['OSSL_PKEY_PARAM_ML_KEM_LAZY',      'lazy',    'int'],
                          )); -}
 /* clang-format on */
 
@@ -341,12 +346,13 @@ load_slot(OSSL_LIB_CTX *libctx, const char *propq, const char *pname,
 {
     EVP_PKEY_CTX *ctx;
     EVP_PKEY **ppkey;
-    OSSL_PARAM parr[] = { OSSL_PARAM_END, OSSL_PARAM_END, OSSL_PARAM_END };
+    OSSL_PARAM parr[] = { OSSL_PARAM_END, OSSL_PARAM_END, OSSL_PARAM_END, OSSL_PARAM_END };
     const char *alg;
     char *group = NULL;
     size_t off, len;
     void *val;
     int ml_kem_slot = key->xinfo->ml_kem_slot;
+    int parri = 0;
     int ret = 0;
 
     if (slot == ml_kem_slot) {
@@ -366,10 +372,11 @@ load_slot(OSSL_LIB_CTX *libctx, const char *propq, const char *pname,
     if ((ctx = EVP_PKEY_CTX_new_from_name(libctx, alg, propq)) == NULL
         || EVP_PKEY_fromdata_init(ctx) <= 0)
         goto err;
-    parr[0] = OSSL_PARAM_construct_octet_string(pname, val, len);
+    parr[parri++] = OSSL_PARAM_construct_octet_string(pname, val, len);
     if (group != NULL)
-        parr[1] = OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME,
-            group, 0);
+        parr[parri++] = OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME,
+                                                   group, 0);
+    parr[parri++] = OSSL_PARAM_construct_int(OSSL_PKEY_PARAM_ML_KEM_LAZY, &key->lazy);
     if (EVP_PKEY_fromdata(ctx, ppkey, selection, parr) > 0)
         ret = 1;
 
@@ -642,6 +649,7 @@ static int mlx_kem_set_params(void *vkey, const OSSL_PARAM params[])
 /* clang-format off */
 {- produce_param_decoder('mlx_gen_set_params',
                          (['OSSL_PKEY_PARAM_PROPERTIES', 'propq', 'utf8_string'],
+                          ['OSSL_PKEY_PARAM_ML_KEM_LAZY',      'lazy',    'int'],
                          )); -}
 /* clang-format on */
 
@@ -658,6 +666,14 @@ static int mlx_kem_gen_set_params(void *vgctx, const OSSL_PARAM params[])
             return 0;
         OPENSSL_free(gctx->propq);
         if ((gctx->propq = OPENSSL_strdup(p.propq->data)) == NULL)
+            return 0;
+    }
+    gctx->lazy = 0;
+    if (p.lazy != NULL)
+    {
+        if (p.lazy->data_type != OSSL_PARAM_INTEGER)
+            return 0;
+        if (!OSSL_PARAM_get_int(p.lazy,&gctx->lazy))
             return 0;
     }
     return 1;
@@ -696,8 +712,13 @@ static const OSSL_PARAM *mlx_kem_gen_settable_params(ossl_unused void *vgctx,
 static void *mlx_kem_gen(void *vgctx, OSSL_CALLBACK *osslcb, void *cbarg)
 {
     PROV_ML_KEM_GEN_CTX *gctx = vgctx;
+    EVP_PKEY_CTX *ml_kem_ctx;
     MLX_KEY *key;
     char *propq;
+    OSSL_PARAM ml_kem_params[] = {
+        {"lazy", OSSL_PARAM_INTEGER, &gctx->lazy, sizeof(int), 0},
+        OSSL_PARAM_END
+    };
 
     if (gctx == NULL
         || (gctx->selection & OSSL_KEYMGMT_SELECT_KEYPAIR) == OSSL_KEYMGMT_SELECT_PUBLIC_KEY)
@@ -712,17 +733,37 @@ static void *mlx_kem_gen(void *vgctx, OSSL_CALLBACK *osslcb, void *cbarg)
     if ((gctx->selection & OSSL_KEYMGMT_SELECT_KEYPAIR) == 0)
         return key;
 
-    /* For now, using the same "propq" for all components */
-    key->mkey = EVP_PKEY_Q_keygen(key->libctx, key->propq,
-        key->minfo->algorithm_name);
-    key->xkey = EVP_PKEY_Q_keygen(key->libctx, key->propq,
-        key->xinfo->algorithm_name,
-        key->xinfo->group_name);
+    ml_kem_ctx = EVP_PKEY_CTX_new_from_name(
+        key->libctx,
+        key->minfo->algorithm_name,
+        propq
+    );
+
+    if (!ml_kem_ctx)
+        goto exit_with_error;
+
+    if (EVP_PKEY_keygen_init(ml_kem_ctx) < 1)
+        goto exit_with_error;
+
+    if (EVP_PKEY_CTX_set_params(ml_kem_ctx, ml_kem_params) < 1)
+        goto exit_with_error;
+
+    key->mkey = NULL;
+    if (EVP_PKEY_keygen(ml_kem_ctx, &key->mkey) < 1)
+        goto exit_with_error;
+
+    /* Cannot use Q_keygen interface for ml-kem and preserve lazy param */
+    key->xkey = EVP_PKEY_Q_keygen(key->libctx, "provider=default",
+                                  key->xinfo->algorithm_name,
+                                  key->xinfo->group_name);
+     
     if (key->mkey != NULL && key->xkey != NULL) {
         key->state = MLX_HAVE_PRVKEY;
         return key;
     }
 
+exit_with_error:
+    EVP_PKEY_CTX_free(ml_kem_ctx);
     mlx_kem_key_free(key);
     return NULL;
 }

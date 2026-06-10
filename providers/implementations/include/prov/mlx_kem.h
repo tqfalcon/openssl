@@ -34,6 +34,7 @@ typedef struct mlx_key_st {
     EVP_PKEY *mkey;
     EVP_PKEY *xkey;
     unsigned int state;
+    int lazy;
 } MLX_KEY;
 
 #define MLX_HAVE_NOKEYS 0

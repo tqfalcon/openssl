@@ -34,6 +34,8 @@ use OpenSSL::paramnames qw(produce_param_decoder);
 #include "prov/securitycheck.h"
 #include "prov/ml_kem.h"
 
+#define OSSL_PKEY_PARAM_ML_KEM_LAZY "lazy"
+
 static OSSL_FUNC_keymgmt_new_fn ml_kem_512_new;
 static OSSL_FUNC_keymgmt_new_fn ml_kem_768_new;
 static OSSL_FUNC_keymgmt_new_fn ml_kem_1024_new;
@@ -71,6 +73,7 @@ typedef struct ml_kem_gen_ctx_st {
     int evp_type;
     uint8_t seedbuf[ML_KEM_SEED_BYTES];
     uint8_t *seed;
+    int lazy;
 } PROV_ML_KEM_GEN_CTX;
 
 static int ml_kem_pairwise_test(const ML_KEM_KEY *key, int key_flags)
@@ -340,6 +343,7 @@ err:
                          (['OSSL_PKEY_PARAM_ML_KEM_SEED', 'seed',    'octet_string'],
                           ['OSSL_PKEY_PARAM_PRIV_KEY',    'privkey', 'octet_string'],
                           ['OSSL_PKEY_PARAM_PUB_KEY',     'pubkey',  'octet_string'],
+                          ['OSSL_PKEY_PARAM_ML_KEM_LAZY',      'lazy',    'int'],
                          )); -}
 /* clang-format on */
 
@@ -419,6 +423,15 @@ static int ml_kem_key_fromdata(ML_KEM_KEY *key,
             ERR_raise(ERR_LIB_PROV, PROV_R_INVALID_SEED_LENGTH);
             return 0;
         }
+    }   
+
+    key->lazy = 0;
+    if (p.lazy != NULL)
+    {
+        if (p.lazy->data_type != OSSL_PARAM_INTEGER)
+            return 0;
+        if (!OSSL_PARAM_get_int(p.lazy,&key->lazy))
+            return 0;
     }
 
     if (p.privkey != NULL && include_private) {
@@ -712,6 +725,7 @@ static int ml_kem_set_params(void *vkey, const OSSL_PARAM params[])
 {- produce_param_decoder('ml_kem_gen_set_params',
                          (['OSSL_PKEY_PARAM_ML_DSA_SEED', 'seed',  'octet_string'],
                           ['OSSL_PKEY_PARAM_PROPERTIES',  'propq', 'utf8_string'],
+                          ['OSSL_PKEY_PARAM_ML_KEM_LAZY',      'lazy',    'int'],
                          )); -}
 /* clang-format on */
 
@@ -743,6 +757,14 @@ static int ml_kem_gen_set_params(void *vgctx, const OSSL_PARAM params[])
         ERR_raise(ERR_LIB_PROV, PROV_R_INVALID_SEED_LENGTH);
         gctx->seed = NULL;
         return 0;
+    }
+    gctx->lazy = 0;
+    if (p.lazy != NULL)
+    {
+        if (p.lazy->data_type != OSSL_PARAM_INTEGER)
+            return 0;
+        if (!OSSL_PARAM_get_int(p.lazy,&gctx->lazy))
+            return 0;
     }
 
     return 1;
@@ -799,6 +821,7 @@ static void *ml_kem_gen(void *vgctx, OSSL_CALLBACK *osslcb, void *cbarg)
 
     if (seed != NULL && !ossl_ml_kem_set_seed(seed, ML_KEM_SEED_BYTES, key))
         return NULL;
+    key->lazy = gctx->lazy;
     genok = ossl_ml_kem_genkey(nopub, 0, key);
 
     /* Erase the single-use seed */

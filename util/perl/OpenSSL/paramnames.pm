@@ -431,6 +431,7 @@ my %params = (
     'OSSL_PKEY_PARAM_ML_KEM_INPUT_FORMATS' => "ml-kem.input_formats",
     'OSSL_PKEY_PARAM_ML_KEM_OUTPUT_FORMATS' => "ml-kem.output_formats",
     'OSSL_PKEY_PARAM_ML_KEM_IMPORT_PCT_TYPE' => "ml-kem.import_pct_type",
+    'OSSL_PKEY_PARAM_ML_KEM_LAZY' => "lazy",
 
 # Key generation parameters
     'OSSL_PKEY_PARAM_FFC_TYPE' =>         "type",

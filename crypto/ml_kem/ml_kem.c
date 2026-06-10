@@ -93,6 +93,8 @@ typedef struct ossl_ml_kem_scalar_st {
     uint16_t c[ML_KEM_DEGREE];
 } scalar;
 
+#define ML_KEM_PUBKEY_DATA_M_SIZE(rank) ((rank)*(rank)*sizeof(scalar))
+
 /* Key material allocation layout */
 #define DECLARE_ML_KEM_PUBKEYDATA(name, rank)                  \
     struct name##_alloc {                                      \
@@ -1278,33 +1280,6 @@ static void inner_product(scalar *out, const scalar *lhs, const scalar *rhs,
  * Here, the output vector must not overlap with the inputs, the result is
  * directly subjected to inverse NTT.
  */
-static void
-matrix_mult_intt(scalar *out, const scalar *m, const scalar *a, int rank)
-{
-    const scalar *ar;
-    int i, j;
-
-    for (i = rank; i-- > 0; ++out) {
-        scalar_mult(out, m++, ar = a);
-        for (j = rank - 1; j > 0; --j)
-            scalar_mult_add(out, m++, ++ar);
-        scalar_inverse_ntt(out);
-    }
-}
-
-/* Here, the output vector must not overlap with the inputs */
-static void
-matrix_mult_transpose_add(scalar *out, const scalar *m, const scalar *a, int rank)
-{
-    const scalar *mc = m, *mr, *ar;
-    int i, j;
-
-    for (i = rank; i-- > 0; ++out) {
-        scalar_mult_add(out, mr = mc++, ar = a);
-        for (j = rank; --j > 0;)
-            scalar_mult_add(out, (mr += rank), ++ar);
-    }
-}
 
 /*-
  * Expands the matrix from a seed for key generation and for encaps-CPA.
@@ -1313,25 +1288,91 @@ matrix_mult_transpose_add(scalar *out, const scalar *m, const scalar *a, int ran
  *
  * Where FIPS 203 computes t = A * s + e, we use the transpose of "m".
  */
-static __owur int matrix_expand(EVP_MD_CTX *mdctx, ML_KEM_KEY *key)
-{
-    scalar *out = key->m;
-    uint8_t input[ML_KEM_RANDOM_BYTES + 2];
+/* Here, the output vector must not overlap with the inputs */
+static __owur
+int matrix_expand_cell(EVP_MD_CTX *mdctx, const ML_KEM_KEY *key, int flat_i, scalar * out){
     int rank = key->vinfo->rank;
     int i, j;
-
+    uint8_t input[ML_KEM_RANDOM_BYTES + 2];
     memcpy(input, key->rho, ML_KEM_RANDOM_BYTES);
+    i = flat_i / rank;
+    j = flat_i % rank;
+    input[ML_KEM_RANDOM_BYTES] = i;
+    input[ML_KEM_RANDOM_BYTES + 1] = j;
+    if (!EVP_DigestInit_ex(mdctx, key->shake128_md, NULL)
+            || !EVP_DigestUpdate(mdctx, input, sizeof(input))
+            || !sample_scalar(out, mdctx))
+        return 0;
+    return 1;
+}
+
+static __owur
+int matrix_expand(EVP_MD_CTX *mdctx, ML_KEM_KEY *key)
+{
+    scalar *out = key->m;
+    scalar tmp;
+    int rank = key->vinfo->rank;
+    int i, j;
+    if (!out) return 1;
+
     for (i = 0; i < rank; i++) {
         for (j = 0; j < rank; j++) {
-            input[ML_KEM_RANDOM_BYTES] = i;
-            input[ML_KEM_RANDOM_BYTES + 1] = j;
-            if (!EVP_DigestInit_ex(mdctx, key->shake128_md, NULL)
-                || !EVP_DigestUpdate(mdctx, input, sizeof(input))
-                || !sample_scalar(out++, mdctx))
+            if (!matrix_expand_cell(mdctx, key, i*rank+j, &tmp))
                 return 0;
+            memcpy(out++, &tmp, sizeof(scalar));
         }
     }
     return 1;
+}
+/* Here, the output vector must not overlap with the inputs */
+static void
+matrix_mult_intt(scalar *out, EVP_MD_CTX *mdctx, const ML_KEM_KEY * key, scalar *a)
+{
+    scalar *ar, m, *m_cell;
+    int rank = key->vinfo->rank;
+    int i, j, mi;
+    m_cell = key->m ? key->m : &m;
+    mi = 0;
+    for (i = rank; i-- > 0; ++out) {
+        if (!key->m) 
+            matrix_expand_cell(mdctx, key, mi++, &m);
+        else 
+            m_cell = key->m + mi++;
+        scalar_mult(out, m_cell, ar = a);
+        for (j = rank - 1; j > 0; --j) {
+            if (!key->m) 
+                matrix_expand_cell(mdctx, key, mi++, &m);
+            else 
+                m_cell = key->m + mi++;
+            scalar_mult_add(out, m_cell, ++ar);
+        }
+        scalar_inverse_ntt(out);
+    }
+}
+
+static void
+matrix_mult_transpose_add(scalar *out, EVP_MD_CTX *mdctx, ML_KEM_KEY * key, scalar *a)
+{
+    scalar m, *m_cell, *mr, *ar;
+    int rank = key->vinfo->rank;
+    int i, j, mci, mri, mi;
+    mci = 0;
+    mri = 0;
+    m_cell = key->m ? key->m : &m;
+    for (i = rank; i-- > 0; ++out) {
+        if (!key->m) 
+            matrix_expand_cell(mdctx, key, (mri = mci++), &m);
+        else 
+            m_cell = key->m + (mri = mci++);
+        scalar_mult_add(out, m_cell, ar = a);
+        for (j = rank; --j > 0; ){
+            if (!key->m) 
+                matrix_expand_cell(mdctx, key, (mri += rank), &m);
+            else 
+                m_cell = key->m + (mri += rank);
+            scalar_mult_add(out, m_cell, ++ar);
+        }
+    }
 }
 
 /*
@@ -1510,7 +1551,7 @@ static __owur int encrypt_cpa(uint8_t out[ML_KEM_SHARED_SECRET_BYTES],
     inner_product(&v, key->t, y, rank);
     scalar_inverse_ntt(&v);
     /* FIPS 203 "u" vector */
-    matrix_mult_intt(u, key->m, y, rank);
+    matrix_mult_intt(u, mdctx, key, y);
 
     /* All done with |y|, now free to reuse tmp[0] for FIPS 203 |e1| */
     if (!gencbd_vector(e1, cbd_2, &counter, r, rank, mdctx, key))
@@ -1719,7 +1760,7 @@ static __owur int genkey(const uint8_t seed[ML_KEM_SEED_BYTES],
         goto end;
 
     /* To |e| we now add the product of transpose |m| and |s|, giving |t|. */
-    matrix_mult_transpose_add(key->t, key->m, key->s, rank);
+    matrix_mult_transpose_add(key->t, mdctx, key, key->s);
     /* The |t| vector is public */
     CONSTTIME_DECLASSIFY(key->t, vinfo->rank * sizeof(scalar));
 
@@ -1881,7 +1922,8 @@ static __owur int add_storage(scalar *pub, scalar *priv, int private, ML_KEM_KEY
     key->d = key->z = NULL;
 
     /* A public key needs space for |t| and |m| */
-    key->m = (key->t = pub) + rank;
+    key->t = pub;
+    key->m = key->lazy? NULL : pub+rank;
 
     /*
      * A private key also needs space for |s| and |z|.
@@ -1987,6 +2029,7 @@ ML_KEM_KEY *ossl_ml_kem_key_new(OSSL_LIB_CTX *libctx, const char *properties,
 ML_KEM_KEY *ossl_ml_kem_key_dup(const ML_KEM_KEY *key, int selection)
 {
     int ok = 0;
+    size_t puballoc;
     ML_KEM_KEY *ret;
     void *tmp_pub;
     void *tmp_priv;
@@ -2012,15 +2055,23 @@ ML_KEM_KEY *ossl_ml_kem_key_dup(const ML_KEM_KEY *key, int selection)
     else if (!ossl_ml_kem_have_prvkey(key))
         selection &= ~OSSL_KEYMGMT_SELECT_PRIVATE_KEY;
 
+    ret->lazy = key->lazy;
+    puballoc = key->vinfo->puballoc;
+    puballoc -= key->lazy ? ML_KEM_PUBKEY_DATA_M_SIZE(key->vinfo->rank) : 0;
+
     switch (selection & OSSL_KEYMGMT_SELECT_KEYPAIR) {
     case 0:
         ok = 1;
         break;
     case OSSL_KEYMGMT_SELECT_PUBLIC_KEY:
-        ok = add_storage(OPENSSL_memdup(key->t, key->vinfo->puballoc), NULL, 0, ret);
+        ok = add_storage(OPENSSL_memdup(
+                key->t, 
+                puballoc), NULL, 0, ret);
         break;
     case OSSL_KEYMGMT_SELECT_PRIVATE_KEY:
-        tmp_pub = OPENSSL_memdup(key->t, key->vinfo->puballoc);
+        tmp_pub = OPENSSL_memdup(
+            key->t,
+            puballoc);
         if (tmp_pub == NULL)
             break;
         tmp_priv = OPENSSL_secure_malloc(key->vinfo->prvalloc);
@@ -2132,6 +2183,7 @@ int ossl_ml_kem_parse_public_key(const uint8_t *in, size_t len, ML_KEM_KEY *key)
 {
     EVP_MD_CTX *mdctx = NULL;
     const ML_KEM_VINFO *vinfo;
+    size_t puballoc;
     int ret = 0;
 
     /* Keys with key material are immutable */
@@ -2145,7 +2197,9 @@ int ossl_ml_kem_parse_public_key(const uint8_t *in, size_t len, ML_KEM_KEY *key)
         || (mdctx = EVP_MD_CTX_new()) == NULL)
         return 0;
 
-    if (add_storage(OPENSSL_malloc(vinfo->puballoc), NULL, 0, key))
+    puballoc = vinfo->puballoc;
+    puballoc -= key->lazy ? ML_KEM_PUBKEY_DATA_M_SIZE(vinfo->rank) : 0;
+    if (add_storage(OPENSSL_malloc(puballoc), NULL, 0, key))
         ret = parse_pubkey(in, mdctx, key);
 
     if (!ret)
@@ -2160,6 +2214,7 @@ int ossl_ml_kem_parse_private_key(const uint8_t *in, size_t len,
 {
     EVP_MD_CTX *mdctx = NULL;
     const ML_KEM_VINFO *vinfo;
+    size_t puballoc;
     int ret = 0;
 
     /* Keys with key material are immutable */
@@ -2173,8 +2228,11 @@ int ossl_ml_kem_parse_private_key(const uint8_t *in, size_t len,
         || (mdctx = EVP_MD_CTX_new()) == NULL)
         return 0;
 
-    if (add_storage(OPENSSL_malloc(vinfo->puballoc),
-            OPENSSL_secure_malloc(vinfo->prvalloc), 1, key))
+    puballoc = vinfo->puballoc;
+    puballoc -= key->lazy ? ML_KEM_PUBKEY_DATA_M_SIZE(vinfo->rank) : 0;
+
+    if (add_storage(OPENSSL_malloc(puballoc),
+                    OPENSSL_secure_malloc(vinfo->prvalloc), 1, key))
         ret = parse_prvkey(in, mdctx, key);
 
     if (!ret)
@@ -2192,6 +2250,7 @@ int ossl_ml_kem_genkey(uint8_t *pubenc, size_t publen, ML_KEM_KEY *key)
     uint8_t seed[ML_KEM_SEED_BYTES];
     EVP_MD_CTX *mdctx = NULL;
     const ML_KEM_VINFO *vinfo;
+    size_t puballoc;
     int ret = 0;
 
     if (key == NULL
@@ -2222,8 +2281,10 @@ int ossl_ml_kem_genkey(uint8_t *pubenc, size_t publen, ML_KEM_KEY *key)
      */
     CONSTTIME_SECRET(seed, ML_KEM_SEED_BYTES);
 
-    if (add_storage(OPENSSL_malloc(vinfo->puballoc),
-            OPENSSL_secure_malloc(vinfo->prvalloc), 1, key))
+    puballoc = vinfo->puballoc;
+    puballoc -= key->lazy ? ML_KEM_PUBKEY_DATA_M_SIZE(vinfo->rank) : 0;
+    if (add_storage(OPENSSL_malloc(puballoc),
+                    OPENSSL_secure_malloc(vinfo->prvalloc), 1, key))
         ret = genkey(seed, mdctx, pubenc, key);
     OPENSSL_cleanse(seed, sizeof(seed));
 
